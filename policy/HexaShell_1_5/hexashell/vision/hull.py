@@ -148,7 +148,6 @@ class Shape:
     err_mm: float | None = None  # one camera: how far the centre moves if the height is off by half (5 mm if known)
     explained: dict[str, float] = field(default_factory=dict)  # share of each outline the shape explains
     judged: dict[str, float] = field(default_factory=dict)  # share of its rays some other camera could judge
-    confirmed: dict[str, float] = field(default_factory=dict)  # share of its rays some other camera's outline meets
     tops: dict[str, float] = field(default_factory=dict)  # the top each camera's outline asks for
     footprint_from: str = ""  # the camera whose surface points gave the footprint ('' for all of them)
     surface: np.ndarray | None = None  # (N, 3) surface points seen by the cameras, below the top
@@ -579,10 +578,9 @@ PLATEAU = 0.005
 #: An outline cut off by the picture's edge is read as going on past it when, ending there, the object explains less
 #: than EXPLAINED of an outline, going on at least that much, and is then at least LOWER times as high; and only
 #: past edges where the camera looks down at least STEEP degrees: past the others a tall object goes on upwards.
-#: The part in the picture belongs to it (AROUND, m, further out at most), and neither reading may be one that
-#: stands instead of lying low (stands_instead).
-#: (Of 794 made-up boxes cut so in the second of two pictures 30% -> 17% were over 10 mm off, of 168 objects of
-#: LIBERO-Pro 2.0's training scenes 53% -> 46%; 119 came out over 5 mm better, 4 worse, and none of 586 upright boxes.
+#: The part in the picture belongs to it (AROUND, m, further out at most).
+#: (Of 794 made-up boxes cut so in the second of two pictures 30% -> 16% were over 10 mm off, of 168 objects of
+#: LIBERO-Pro 2.0's training scenes 53% -> 46%; 123 came out over 5 mm better, 5 worse, and none of 586 upright boxes.
 #: Read so whenever cut, bottles and baskets were laid flat, 10-18 cm off, with nothing to tell it by.)
 EXPLAINED = 0.9
 LOWER = 0.7
@@ -603,7 +601,7 @@ def shape(sights: list[Sight], floor: float = TABLE_Z, *, rays: int = RAYS) -> S
     An outline that the picture's edge cuts off does not show where the object ends there.  It is read
     as ending at the edge; when that leaves an outline unexplained, as going on past it (EXPLAINED), but
     not as a flat object lying long and far behind a tall one whose upper part is past the edge: the
-    other camera cannot tell the two apart (LOWER, STEEP, stands_instead).
+    other camera cannot tell the two apart (LOWER, STEEP).
     """
     out = _shape(sights, floor, rays)
     if out.least >= EXPLAINED or len(sights) < 2:
@@ -611,8 +609,7 @@ def shape(sights: list[Sight], floor: float = TABLE_Z, *, rays: int = RAYS) -> S
     past = [s.goes_on() for s in sights]
     if any(any(edges) for edges in past):
         on = _shape(sights, floor, rays, past)
-        if (on.least >= EXPLAINED and (not out.ok or (on.size[2] >= LOWER * out.size[2] and _covers(on, out.center)))
-                and all(stands_instead(read, sights, floor) is None for read in (out, on) if read.ok)):
+        if on.least >= EXPLAINED and (not out.ok or (on.size[2] >= LOWER * out.size[2] and _covers(on, out.center))):
             return on
     return out
 
@@ -625,43 +622,6 @@ def _covers(shape: Shape, point) -> bool:
     t = math.radians(shape.yaw or 0.0)
     along, across = off[0] * math.cos(t) + off[1] * math.sin(t), off[1] * math.cos(t) - off[0] * math.sin(t)
     return bool(abs(along) <= shape.size[0] / 2 + AROUND and abs(across) <= shape.size[1] / 2 + AROUND)
-
-
-#: When the first camera sees all of an object and every other one only part of it (cut off by the
-#: picture's edge or the robot), the others may not rule out the space the object hides from the first
-#: camera: the standing reading runs along it, and an object standing up reads as one lying low and long
-#: down the first camera's view.  Such a box is doubted when the others' outlines meet fewer than
-#: CONFIRMED_MIN of the first one's rays, its footprint is LONG_ALONG times longer down that camera's
-#: view than across it, and the first camera alone reads the object at least TALLER_RATIO times and
-#: TALLER_BY (m) taller.
-CONFIRMED_MIN = 0.5
-LONG_ALONG = 1.5
-TALLER_RATIO = 1.5
-TALLER_BY = 0.05
-
-
-def stands_instead(shape: Shape, sights: list[Sight], floor: float = TABLE_Z) -> Shape | None:
-    """The first camera's own reading of an object the other cameras see only part of, when that
-    reads it standing much taller than the box lying low and long down its view (see CONFIRMED_MIN)."""
-    first = sights[0]
-    if len(sights) < 2 or not first.whole or any(s.whole for s in sights[1:]):
-        return None
-    if shape.confirmed.get(first.cam, 1.0) >= CONFIRMED_MIN:
-        return None
-    down = np.asarray(shape.center[:2], float) - first.camera.position[:2]
-    length, width = float(shape.size[0]), float(shape.size[1])
-    if shape.round or np.linalg.norm(down) < 1e-6:
-        return None
-    phi = math.radians(shape.yaw or 0.0) - math.atan2(down[1], down[0])
-    along = length * abs(math.cos(phi)) + width * abs(math.sin(phi))
-    across = length * abs(math.sin(phi)) + width * abs(math.cos(phi))
-    if along < LONG_ALONG * across:
-        return None
-    one = single(first, floor)
-    tall = float(shape.size[2])
-    if not one.ok or one.size[2] < max(TALLER_RATIO * tall, tall + TALLER_BY):
-        return None
-    return one
 
 
 def _shape(sights: list[Sight], floor: float, rays: int, past: list | None = None) -> Shape:
@@ -682,7 +642,7 @@ def _shape(sights: list[Sight], floor: float, rays: int, past: list | None = Non
         res = _march(space, i, _ray_pixels(s, rays), box)
         results.append(res)
         n = max(len(res.pixels), 1)
-        out.explained[s.cam] = out.confirmed[s.cam] = round(float(res.hit.sum()) / n, 3)
+        out.explained[s.cam] = round(float(res.hit.sum()) / n, 3)
         out.judged[s.cam] = round(float(res.judged.sum()) / n, 3)
     # first guess at the top: the lowest height that explains almost every pixel of every outline
     # (a rim's height only from the slanted cameras, as for a standing object's top)

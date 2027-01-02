@@ -79,7 +79,7 @@ class Robot:
 
     def wait(self, n):
         """Hold everything still for n steps (one step = 0.04 s of simulated time), n <= 200, for things that move by
-        themselves: the other motions return once the arm stands still.  Returns a Waited (.moved_m)."""
+        themselves: the other motions already wait for the arm to arrive.  Returns a Waited (.moved_m)."""
         return self._call("wait", (n,), {})
 
     def mark(self, arm, **points):

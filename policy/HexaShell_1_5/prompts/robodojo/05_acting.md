@@ -31,9 +31,10 @@ How motions run:
   turns an object, to let go and leave with one hand while the other goes on, to send one arm home while the
   other works, to carry, fold or close both grippers together.
 - Every motion runs at one pace: along a line at most 2.5 cm and 8 degrees a step. Turning a hand by 90 degrees takes as
-  long as moving it 30 cm, so prefer grasps and views that turn it little. A motion returns once the arm
-  stands still: a `wait` after it changes nothing and uses steps. What is held firmly follows the hand at this
-  pace: carry it in one motion rather than in many short ones.
+  long as moving it 30 cm, so prefer grasps and views that turn it little. A motion returns once the arm has
+  arrived, or 8 steps after its last target where something holds it back: a `wait` after it changes nothing
+  and uses steps. What is held firmly follows the hand at this pace: carry it in one motion rather than in many
+  short ones.
 
 The gripper:
 - It is position-controlled: `'close'` squeezes whatever is between the pads and keeps squeezing
