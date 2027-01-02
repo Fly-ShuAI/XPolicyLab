@@ -12,9 +12,11 @@ The client never reads proxy settings from the environment.  Failures are sorted
   seconds of failures in a row, whichever comes first.  A 400 that does not say what is wrong with the
   request (:data:`UNEXPLAINED`) is one of them: a gateway's own trouble, where the same request often
   passes a few seconds later;
-* anything else (other 4xx): our request is wrong and retrying will not help.  A request longer than
-  the model's context window is told apart (``GatewayError.kind`` "context"): the episode compacts
-  the conversation and asks again (runtime/compaction.py).
+* anything else (another 4xx, or an answer the endpoint's content filter cut off): most likely the request
+  itself is wrong, but a gateway also refuses a sound one now and then, so it is sent again
+  ``REFUSED_RETRIES`` times, about a minute in all.  A request longer than the model's context window is told
+  apart (``GatewayError.kind`` "context") and not sent again: the episode compacts the conversation and asks
+  with that (runtime/compaction.py).
 
 Every attempt is reported through ``log`` so the episode record shows where the time went, and
 ``Gateway.lost_s`` adds up the time spent on failed attempts and the pauses after them.  An attempt's
@@ -77,7 +79,9 @@ OUT_OF_CREDIT = {402, 403}
 #: (context_length_exceeded), Anthropic ("prompt is too long", "... exceed context limit").
 TOO_LONG = re.compile(r"context[ _-]?(length|window|limit)|prompt is too long|too many tokens", re.I)
 #: How a 400 reads that blames the request without saying why, a gateway's stand-in for a failure behind it.
-UNEXPLAINED = re.compile(r"request could not be processed", re.I)
+UNEXPLAINED = re.compile(r"could not be processed|request blocked", re.I)
+#: How often a request refused for any other reason is sent again (with the pauses of RETRY_PAUSE).
+REFUSED_RETRIES = 5
 #: the header that names the episode on every request (only with session_header)
 SESSION_HEADER = "X-Session-Id"
 #: vLLM's header that sends a request to one data-parallel engine
@@ -214,6 +218,7 @@ class Gateway:
         payload = json.dumps(self.body(messages, tools, tool_choice), ensure_ascii=False,
                              separators=(",", ":")).encode("utf-8", "replace")
         failures = 0
+        refused = 0
         limited = 0
         broke = 0
         broke_since = None
@@ -241,7 +246,9 @@ class Gateway:
                      "seconds": round(took, 2), "bytes": len(payload)}
             if len(self.urls) > 1:
                 event["replica"] = self.replica
-            if status == 200 and isinstance(data, dict) and data.get("choices"):
+            answered = status == 200 and isinstance(data, dict) and bool(data.get("choices"))
+            filtered = answered and data["choices"][0].get("finish_reason") == "content_filter"
+            if answered and not filtered:
                 message = data["choices"][0].get("message") or {}
                 usage = read_usage(data.get("usage"))
                 if message.get("model"):  # the model that answered, when the gateway says
@@ -256,7 +263,9 @@ class Gateway:
                              finish_reason=data["choices"][0].get("finish_reason"), usage=usage,
                              reasoning=message.get("reasoning_content") or message.get("reasoning"),
                              attempts=attempts, seconds=time.monotonic() - t_first, raw_message=message)
-            if status == 200:
+            if filtered:
+                status, problem = 0, "the endpoint's content filter cut the answer off"
+            elif status == 200:
                 status, problem = 0, f"answer without choices: {str(data)[:300]}"
             event["error"] = (problem or "")[:500]
             self.log(event)
@@ -273,7 +282,7 @@ class Gateway:
                     raise GatewayError(f"the gateway account stayed out of credit for "
                                        f"{time.monotonic() - broke_since:.0f}s: {problem}", "failing", status)
                 pause = _pause(BILLING_PAUSE, broke)
-            elif status in TRANSIENT or status >= 500 or _unexplained(status, problem):
+            elif not filtered and (status in TRANSIENT or status >= 500 or _unexplained(status, problem)):
                 failures += 1
                 failing_since = failing_since or t0
                 if failures > self.retries or time.monotonic() - failing_since > TRANSIENT_WAIT:
@@ -283,8 +292,12 @@ class Gateway:
                 pause = _pause(RETRY_PAUSE, failures)
                 self._move(status)
             else:
-                kind = "context" if status in (400, 413) and TOO_LONG.search(problem or "") else "refused"
-                raise GatewayError(f"the gateway refused the request: {status} {problem}", kind, status)
+                refused += 1
+                too_long = status in (400, 413) and bool(TOO_LONG.search(problem or ""))
+                if too_long or refused > REFUSED_RETRIES:
+                    raise GatewayError(f"the gateway refused the request: {status} {problem}",
+                                       "context" if too_long else "refused", status)
+                pause = _pause(RETRY_PAUSE, refused)
             t_pause = time.monotonic()
             self._sleep(min(pause, max(0.0, deadline - time.monotonic() - 1.0)), stop)
             self.lost_s += time.monotonic() - t_pause
@@ -348,8 +361,8 @@ class Gateway:
 
 
 def _unexplained(status: int, problem: str | None) -> bool:
-    """A 400 that does not say what is wrong with the request (one too long for the model does)."""
-    return status == 400 and bool(UNEXPLAINED.search(problem or "")) and not TOO_LONG.search(problem or "")
+    """A 400 or 403 that does not say what is wrong with the request (one too long for the model does)."""
+    return status in (400, 403) and bool(UNEXPLAINED.search(problem or "")) and not TOO_LONG.search(problem or "")
 
 
 def _out_of_credit(problem: str | None) -> bool:

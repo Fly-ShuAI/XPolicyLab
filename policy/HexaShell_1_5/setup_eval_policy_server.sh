@@ -44,8 +44,18 @@ export no_proxy="${NO_PROXY}"
 # the debug check (EVAL_ENV_TYPE=debug) starts no agent and needs no SAM3
 sam3_port=${SAM3_PORT:-18300}
 export HEXASHELL_SAM3_URL="http://127.0.0.1:${sam3_port}"
-if [[ "${EVAL_ENV_TYPE:-}" != debug ]] && ! curl -sf --noproxy '*' --max-time 10 "${HEXASHELL_SAM3_URL}/health" > /dev/null; then
-    bash "${SCRIPT_DIR}/scripts/sam3_service.sh" start "${SAM3_GPU:-${policy_gpu_id}}" "${sam3_port}"
+# a busy service may take long to answer: it is asked three times before one is started, and again when the start
+# fails (the one that runs may have answered late, or another evaluation may have started it meanwhile)
+sam3_answers() {
+    local try
+    for try in 1 2 3; do
+        if curl -sf --noproxy '*' --max-time 20 "${HEXASHELL_SAM3_URL}/health" > /dev/null; then return 0; fi
+        sleep 2
+    done
+    return 1
+}
+if [[ "${EVAL_ENV_TYPE:-}" != debug ]] && ! sam3_answers; then
+    bash "${SCRIPT_DIR}/scripts/sam3_service.sh" start "${SAM3_GPU:-${policy_gpu_id}}" "${sam3_port}" || sam3_answers
 fi
 
 exec env \

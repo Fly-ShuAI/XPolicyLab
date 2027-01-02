@@ -381,7 +381,14 @@ class Episode:
                 self.rec.event({"kind": "nudge", "left": nudges})
                 continue
             for i, call in enumerate(calls):
-                answer = self._cell(*early) if i == 0 and early is not None else self._answer(call)
+                try:
+                    answer = self._cell(*early) if i == 0 and early is not None else self._answer(call)
+                except Exception as exc:  # noqa: BLE001 - one call fails, and the episode goes on
+                    self.errors.append(f"{call['function']['name']}: {type(exc).__name__}: {exc}")
+                    self.rec.event({"kind": "call_failed", "turn": self.turns, "tool": call["function"]["name"],
+                                    "traceback": traceback.format_exc()})
+                    answer = (f"The policy's own software failed while it answered this call ({type(exc).__name__}: "
+                              f"{exc}). What had run until then stands. Check the state before continuing.")
                 self.conv.tool(call["id"], answer)
             if self.turn_pictures:
                 pics = self.turn_pictures[-PICTURES_PER_TURN:]

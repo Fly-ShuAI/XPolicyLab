@@ -62,6 +62,11 @@ class Stop(Exception):
 Dispatch = Callable[[str, tuple, dict], Any]
 
 
+#: How often a worker is started before the failure is passed on, and the pause in between (seconds).
+START_TRIES = 3
+START_PAUSE_S = 2.0
+
+
 class Kernel:
     def __init__(self, workspace: Path, dispatch: Dispatch, *, cpu_s: float = 120.0, idle_s: float = 150.0,
                  total_s: float = 1800.0, python: str | None = None, proxy: str = DEFAULT_PROXY,
@@ -84,6 +89,17 @@ class Kernel:
 
     # -- process -----------------------------------------------------------------------------------
     def start(self) -> None:
+        for tries in range(1, START_TRIES + 1):
+            try:
+                return self._start()
+            except (OSError, EOFError, RuntimeError) as exc:  # short of memory or processes for a moment, say
+                self.log({"kind": "worker_start_failed", "try": tries, "error": f"{type(exc).__name__}: {exc}"})
+                self._kill()
+                if tries == START_TRIES:
+                    raise
+                time.sleep(START_PAUSE_S)
+
+    def _start(self) -> None:
         self.close()
         self.workspace.mkdir(parents=True, exist_ok=True)
         ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -147,14 +163,30 @@ class Kernel:
     # -- cells -------------------------------------------------------------------------------------
     def run(self, code: str, *, more: Callable[[], tuple[str, bool]] | None = None) -> CellResult:
         """With ``more``, each update is a longer source prefix and whether more will follow."""
+        t0, calls = time.monotonic(), []
+        try:
+            return self._run(code, more, t0, calls)
+        except Exception as exc:  # noqa: BLE001 - no process, or the way to it is broken: the next cell gets a new one
+            self.log({"kind": "worker_lost", "traceback": traceback.format_exc()})
+            self._kill()
+            self.close()
+            return CellResult("", f"the Python process running the cells failed ({type(exc).__name__}: {exc}); it "
+                              "will be restarted for the next cell: all variables are lost.",
+                              restarted=True, elapsed=time.monotonic() - t0, calls=calls)
+
+    def _run(self, code: str, more, t0: float, calls: list[dict]) -> CellResult:
         restarted = False
         if self.proc is None or self.proc.poll() is not None:
             restarted = self.starts > 0
             self.start()
-        t0 = time.monotonic()
-        wire.send(self.conn, ("exec", code, more is not None))
-        calls: list[dict] = []
-        last = t0
+        try:
+            wire.send(self.conn, ("exec", code, more is not None))
+        except OSError:  # the process went just now: the cell has not begun, and a new process takes it
+            self._kill()
+            restarted = True
+            self.start()
+            wire.send(self.conn, ("exec", code, more is not None))
+        t0 = last = time.monotonic()
         interrupted_at = None
         why = ""
         expired = False

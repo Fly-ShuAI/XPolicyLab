@@ -28,6 +28,12 @@ import numpy as np
 from PIL import Image
 
 DEFAULT_URL = "http://127.0.0.1:18300"
+#: A request that finds no service, gets no answer in time or finds the GPU out of memory (it is shared) is sent
+#: again, with growing pauses (start, factor, ceiling; seconds), until this many seconds have passed: a service
+#: that starts again is back within a minute or so.  When that was in vain, the requests after it do not wait,
+#: until the service answers again.
+WAIT_S = 60.0
+PAUSE = (0.2, 2.0, 5.0)
 
 
 class Sam3Error(RuntimeError):
@@ -94,6 +100,7 @@ class Sam3Client:
         self._known: OrderedDict[str, None] = OrderedDict()  # ids the service has (as far as we know)
         self._remember = remember
         self._lock = threading.Lock()
+        self._gone = False  # the last request waited for the service in vain
         self.stats = {"segments": 0, "uploads": 0, "reuploads": 0, "retries": 0, "ms": 0.0}
 
     # public
@@ -209,27 +216,40 @@ class Sam3Client:
                 self._known.popitem(last=False)
 
     def _post(self, path: str, body: dict) -> tuple[int, dict]:
-        status, data = self._request("POST", path, body)
-        if status == 503 and "out of memory" in str(data.get("error", "")):
-            time.sleep(1.0)  # the GPU is shared; memory may be back in a moment
-            self._count("retries")
-            status, data = self._request("POST", path, body)
-        return status, data
+        return self._request("POST", path, body)
 
     def _request(self, method: str, path: str, body: dict | None) -> tuple[int, dict]:
-        for attempt in (1, 2):
+        t0, tries = time.monotonic(), 0
+        while True:
+            tries += 1
+            failure = None
             try:
-                resp = self._http.request(method, path, json=body)
-                break
-            except httpx.TimeoutException as exc:
-                raise Sam3Unavailable(f"SAM3 service at {self.url} gave no answer within {self._timeout:g}s "
-                                      f"({type(exc).__name__})") from exc
-            except httpx.TransportError as exc:  # refused, reset, or a stale keep-alive connection
-                if attempt == 2:
-                    raise Sam3Unavailable(f"SAM3 service at {self.url} is not reachable ({type(exc).__name__}: "
-                                          f"{exc}); start it with scripts/sam3_service.sh start GPU PORT") from exc
-                self._count("retries")
-                time.sleep(0.2)
+                status, data = self._once(method, path, body)
+                if status != 503 or "out of memory" not in str(data.get("error", "")):
+                    self._gone = False
+                    return status, data
+            except Sam3Unavailable as exc:
+                failure = exc
+            # a stale keep-alive connection fails once: two tries at least, unless the first took its whole time
+            slow = failure is not None and isinstance(failure.__cause__, httpx.TimeoutException)
+            if (tries >= 2 or slow) and (self._gone or time.monotonic() - t0 >= WAIT_S):
+                self._gone = True
+                if failure is not None:
+                    raise failure
+                return status, data
+            self._count("retries")
+            start, factor, ceiling = PAUSE
+            time.sleep(min(ceiling, start * factor ** (tries - 1)))
+
+    def _once(self, method: str, path: str, body: dict | None) -> tuple[int, dict]:
+        try:
+            resp = self._http.request(method, path, json=body)
+        except httpx.TimeoutException as exc:
+            raise Sam3Unavailable(f"SAM3 service at {self.url} gave no answer within {self._timeout:g}s "
+                                  f"({type(exc).__name__})") from exc
+        except httpx.TransportError as exc:  # refused, reset, or a stale keep-alive connection
+            raise Sam3Unavailable(f"SAM3 service at {self.url} is not reachable ({type(exc).__name__}: "
+                                  f"{exc}); start it with scripts/sam3_service.sh start GPU PORT") from exc
         try:
             data = resp.json()
         except ValueError:
